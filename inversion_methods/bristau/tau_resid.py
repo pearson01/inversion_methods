@@ -141,7 +141,9 @@ def prepare_tau_resid_indexing(Y_dic, Hz_dic, Ytime_dic, siteindicator_dic, sigm
         n = len(Y)
 
         prev_Y = np.zeros(n, dtype=float)
-        prev_H = np.zeros_like(H, dtype=float)
+        # Same dtype as H, so a float32 H (h_precision = "float32") gives a
+        # float32 prev_H rather than a float64 copy twice the size.
+        prev_H = np.zeros_like(H)
         prev_sigma_obs = np.zeros(n, dtype=float)
         gap = np.zeros(n, dtype=float)
         has_prev = np.zeros(n, dtype=bool)
@@ -238,6 +240,11 @@ def _subtract_scaled_previous_rows(Hz, prev_H, phi_mean, out):
     fastmath=True -- it lets the compiler fuse the multiply and subtract,
     which changes the last bits of the result.
 
+    Works for float64 or float32 Hz/prev_H/out (numba compiles a separate
+    version for each). With float32 arrays the multiply and subtract are
+    done in float64, because phi_mean is float64, and rounded once when
+    stored in out.
+
     Compiled on first call (about 2 s, once per chain process).
     """
     for i in numba.prange(Hz.shape[0]):
@@ -295,13 +302,17 @@ def whiten_observations(Y_dic, Hz_dic, sigma_obs_dic, prev_Y_dic, prev_H_dic, pr
         has_prev = has_prev_dic[t]
         phi = np.where(has_prev, np.exp(-gap_dic[t] / tau), 0.0)
 
-        # Correlations below machine epsilon have no representable effect
-        # (1 - phi**2 already rounds to 1 for phi < ~1e-8). Left in, exp()
-        # underflows to subnormal values once gap / tau > ~708, and those
-        # propagate into Hz_out wherever Hz is zero, making every later BLAS
-        # call on Hz_out (the per-period Gram matrix in particular) ~100x
-        # slower.
-        phi[phi < np.finfo(float).eps] = 0.0
+        # Correlations below the machine epsilon of H's dtype have no
+        # representable effect on the whitened H (and for float64, 1 - phi**2
+        # already rounds to 1 for phi < ~1e-8). Left in, exp() underflows to
+        # subnormal values once gap / tau > ~708, and those propagate into
+        # Hz_out wherever Hz is zero, making every later BLAS call on Hz_out
+        # (the per-period Gram matrix in particular) ~100x slower. For a
+        # float32 H the cut-off is float32's epsilon (~1e-7), which also
+        # keeps phi * prev_H out of float32's subnormal range (see
+        # FLOAT32_FLUSH_TO_ZERO_BELOW in precision.py). For a float64 H it is
+        # float64's epsilon, as before.
+        phi[phi < np.finfo(Hz_dic[t].dtype).eps] = 0.0
 
         err_var_prev = sigma2_exc + prev_sigma_obs_dic[t]**2
         ratio = np.where(has_prev, np.sqrt(err_var / np.maximum(err_var_prev, 1e-12)), 1.0)
@@ -311,8 +322,9 @@ def whiten_observations(Y_dic, Hz_dic, sigma_obs_dic, prev_Y_dic, prev_H_dic, pr
 
         # Hz_out[t] = Hz_dic[t] - phi_mean[:, None] * prev_H_dic[t], done by a
         # compiled, multi-threaded loop because on large runs this one line
-        # is most of the function's cost. Same result, bit for bit.
-        Hz_out[t] = np.empty(Hz_dic[t].shape, dtype=float)
+        # is most of the function's cost. Same result, bit for bit. Hz_out
+        # has the same dtype as Hz (float32 with h_precision = "float32").
+        Hz_out[t] = np.empty(Hz_dic[t].shape, dtype=Hz_dic[t].dtype)
         _subtract_scaled_previous_rows(Hz_dic[t], prev_H_dic[t], phi_mean, Hz_out[t])
 
         # Rows with no predecessor in this period are dropped from the likelihood.

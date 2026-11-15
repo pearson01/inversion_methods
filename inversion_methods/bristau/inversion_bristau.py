@@ -13,6 +13,8 @@ from inversion_methods.bristau.sigma_exc import update_sigma2_exc, sigma_exc_sch
 from inversion_methods.bristau.siqma_qx import update_sigma2_qx, sigma_qx_scheme_select, initialise_sigma2_qx_vector, sigma_qx_trace_params, build_group_id_coordinate
 from inversion_methods.bristau.kappa_x import update_kappa_x, update_kappa_x_marginal, kappa_x_scheme_select, initialise_kappa_x_vector, kappa_x_trace_params, kappa_x_upper_bound, resolve_kappa_x_minfold
 from inversion_methods.bristau.bristau_filter_sampler import iterative_augmented_mxkf, augmented_backward_sampler, amxkf_inputs
+from inversion_methods.bristau.precision import check_h_precision, store_at_h_precision, observations_minus_reference
+from inversion_methods.manipulation.lognormal_transformations import state_vector_mu_transform
 from inversion_methods.bristau.tau_resid import tau_scheme_select, tau_trace_params, initialise_tau, update_tau_resid, prepare_tau_resid_indexing, whiten_observations, prepare_tau_sampler_inputs, sample_tau, match_numba_threads_to_blas
 
 from openghg_inversions import utils, convert
@@ -35,6 +37,9 @@ class MessyInput:
     nxout: int
     Hbc: np.ndarray | None = None
     use_bc: bool = False
+    # h_precision: "float64" (default) or "float32", the precision H is
+    # stored at. See InversionParameters in bristau.py and precision.py.
+    h_precision: str = "float64"
 
 
 @dataclass
@@ -83,6 +88,10 @@ class InversionInput:
     # mean_correction: report post-hoc mean-corrected flux paths (see
     # InversionParameters in bristau.py and augmented_backward_sampler).
     mean_correction: bool = False
+    # h_precision: the precision Hz_dic, Hx_dic and Hbc_dic are stored at,
+    # "float64" (default) or "float32". Set by bristau_monthly_dictionaries,
+    # which is where H is converted. See precision.py.
+    h_precision: str = "float64"
 
 
 def bristau_monthly_dictionaries(config: MessyInput) -> InversionInput:
@@ -101,6 +110,7 @@ def bristau_monthly_dictionaries(config: MessyInput) -> InversionInput:
     Ymonth = to_datetime(config.Ytime).to_period("M")
     nperiod = len(allmonth)
     HxT = config.Hx.T
+    h_precision = check_h_precision(config.h_precision)
 
     if config.use_bc:
         nbc = config.Hbc.shape[0]
@@ -123,15 +133,19 @@ def bristau_monthly_dictionaries(config: MessyInput) -> InversionInput:
         Y_dic[period] = config.Y[mnthloc]
         sigma_obs_dic[period] = config.sigma_obs[mnthloc]
         Ytime_dic[period] = config.Ytime[mnthloc]
-        Hx_dic[period] = HxT[mnthloc, :]
+        # H is stored at the precision chosen by h_precision: unchanged for
+        # "float64" (the default), a float32 copy for "float32".
+        Hx_dic[period] = store_at_h_precision(HxT[mnthloc, :], h_precision)
         siteindicator_dic[period] = config.siteindicator[mnthloc]
         if config.use_bc:
-            Hbc_dic[period] = HbcT[mnthloc, :]
+            Hbc_dic[period] = store_at_h_precision(HbcT[mnthloc, :], h_precision)
             Hz_dic[period] = np.hstack((Hx_dic[period], Hbc_dic[period]))
         else:
             Hz_dic[period] = Hx_dic[period]
         
-        Hr = np.zeros((len(Y_dic[period]), nr))
+        # Hr has the same dtype as the rest of Hz: np.hstack would otherwise
+        # turn a float32 Hz back into float64.
+        Hr = np.zeros((len(Y_dic[period]), nr), dtype=Hz_dic[period].dtype)
         Hz_dic[period] = np.hstack((Hz_dic[period], Hr))
 
 
@@ -145,7 +159,8 @@ def bristau_monthly_dictionaries(config: MessyInput) -> InversionInput:
                         nperiod=nperiod,
                         nbc=nbc,
                         nxout=config.nxout,
-                        nr=nr) 
+                        nr=nr,
+                        h_precision=h_precision) 
 
 
 def prior_parser(prior):
@@ -496,6 +511,34 @@ def augmented_ffbs_mxkf_gibbs_multi_slice(config: InversionInput, rng=None, prin
     zprior_mus = np.concatenate((xprior_mus, rprior_mus,))
 
     # ------------------------------------------------------------------
+    # Observations given to the forward filter
+    #
+    # With h_precision = "float64" (the default) the filter is given Y
+    # itself. With "float32" it is given Y - H z_reference instead, where
+    # z_reference is the prior median state, worked out once here in
+    # float64. The large, nearly constant background in Y then cancels in
+    # float64, and the float32 products only have to resolve the much
+    # smaller departure from the reference state (see precision.py). The
+    # filter adds back the z_reference part exactly.
+    #
+    # Whitening is linear in Y, so whitening Y - H z_reference (with its
+    # predecessors' prev_Y - prev_H z_reference) gives exactly the whitened
+    # Y minus the whitened H times z_reference.
+    # ------------------------------------------------------------------
+
+    if config.h_precision == "float32":
+        z_reference = state_vector_mu_transform(zprior_mus, config.xprior, config.bcprior, config.rprior, config.nbasis, config.nbc, config.nr)
+        Y_filter_dic = observations_minus_reference(config.Y_dic, config.Hz_dic, z_reference)
+        prev_Y_filter_dic = observations_minus_reference(obs_prev_Y_dic, obs_prev_H_dic, z_reference)
+    else:
+        z_reference = None
+        Y_filter_dic = config.Y_dic
+        prev_Y_filter_dic = obs_prev_Y_dic
+
+    if print_chain_progress:
+        print(f"Observation operator H stored as {config.h_precision}", flush=True)
+
+    # ------------------------------------------------------------------
     # Output traces
     # ------------------------------------------------------------------
 
@@ -650,10 +693,11 @@ def augmented_ffbs_mxkf_gibbs_multi_slice(config: InversionInput, rng=None, prin
         # once per iteration (below), and Y_dic/Hz_dic never change, so this
         # is the only place this needs recomputing. A no-op (identical
         # Y/Hz, err_var == sigma2_exc + sigma_obs**2) whenever tau_current
-        # is 0, i.e. whenever this feature isn't in use.
+        # is 0, i.e. whenever this feature isn't in use. Y_filter_dic is Y,
+        # or Y - H z_reference with h_precision = "float32" (see above).
         Y_dic_whitened, Hz_dic_whitened, err_var_dic = whiten_observations(
-            config.Y_dic, config.Hz_dic, config.sigma_obs_dic,
-            obs_prev_Y_dic, obs_prev_H_dic, obs_prev_sigma_obs_dic, obs_gap_dic, obs_has_prev_dic,
+            Y_filter_dic, config.Hz_dic, config.sigma_obs_dic,
+            prev_Y_filter_dic, obs_prev_H_dic, obs_prev_sigma_obs_dic, obs_gap_dic, obs_has_prev_dic,
             sigma2_exc_current, tau_current, config.nperiod,
         )
 
@@ -679,8 +723,9 @@ def augmented_ffbs_mxkf_gibbs_multi_slice(config: InversionInput, rng=None, prin
             kappa_r=config.kappa_r,
             za_mu_warmstart=za_mu_prev,
             err_var_dic=err_var_dic,
-            Y_dic_raw=config.Y_dic,
+            Y_dic_raw=Y_filter_dic,
             Hz_dic_raw=config.Hz_dic,
+            z_reference=z_reference,
             analysis_form=analysis_form,
             warm_start=config.warm_start,
             gn_stopping_rule=config.gn_stopping_rule,
@@ -1166,14 +1211,15 @@ def bristau_postprocessouts(config: PostProcessInput) -> xr.Dataset:
         
     if config.nbc:
         Hbc = np.vstack(list(config.Hbc_dic.values()))
-        YaprioriBC = np.sum(Hbc, axis=1)
-        Yapriori = np.sum(Hx, axis=1) + np.sum(Hbc, axis=1)
+        # Summed in float64 whatever precision H is stored at.
+        YaprioriBC = np.sum(Hbc, axis=1, dtype=np.float64)
+        Yapriori = np.sum(Hx, axis=1, dtype=np.float64) + YaprioriBC
         Ymodbc_dic = {}
         bcouts_median = np.median(config.bctrace, axis=0)
         bcouts_68 = np.zeros((config.nperiod, len(nui), config.nbc))
         bcouts_95 = np.zeros((config.nperiod, len(nui), config.nbc))
     else:
-        Yapriori = np.sum(Hx, axis=1)        
+        Yapriori = np.sum(Hx, axis=1, dtype=np.float64)
 
     sitenum = np.arange(len(config.sites))
 

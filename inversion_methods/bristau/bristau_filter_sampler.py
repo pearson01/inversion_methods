@@ -45,6 +45,12 @@ class amxkf_inputs:
     # sampler can return a mean-corrected copy of each sampled path (see
     # augmented_backward_sampler). The forward filter itself is unchanged.
     mean_correction: bool = False
+    # z_reference: None (default) when Hz_dic is float64. With a float32
+    # Hz_dic (h_precision = "float32", see precision.py) it is the fixed
+    # reference state, and Y_dic and Y_dic_raw then hold Y - H z_reference
+    # rather than Y. The Gram step and the backward sampler's residuals add
+    # the z_reference part back in float64.
+    z_reference: np.ndarray | None = None
 
 
 @dataclass
@@ -80,6 +86,10 @@ class abs_inputs:
     mean_correction: bool = False
     G_list: list | None = None
     g_list: list | None = None
+    # z_reference: as in amxkf_inputs. When it is given, Y_dic holds
+    # Y - Hz z_reference, and observation_residuals() uses it to form the
+    # residuals.
+    z_reference: np.ndarray | None = None
 
 
 
@@ -792,9 +802,25 @@ def iterative_augmented_mxkf(config: amxkf_inputs) -> abs_inputs:
             sigma_obs = config.sigma_obs_dic[t]
             err_var_inv = 1 / (config.sigma2_exc + sigma_obs**2)
 
-        HTrinv = H_t.T * err_var_inv[None, :]
-        G_list[t] = HTrinv @ H_t
-        g_list[t] = HTrinv @ Y_t
+        # The products below are done in H's own precision (float32 with
+        # h_precision = "float32", otherwise float64). err_var_inv is
+        # converted to that precision first: multiplying a float32 H by a
+        # float64 err_var_inv would make numpy silently build a float64 copy
+        # of H and do the whole product in float64. G and g are converted to
+        # float64 straight away, so everything after this loop is float64.
+        # For a float64 H none of these conversions changes anything.
+        HTrinv = H_t.T * err_var_inv.astype(H_t.dtype, copy=False)[None, :]
+        G_list[t] = (HTrinv @ H_t).astype(np.float64, copy=False)
+
+        if config.z_reference is None:
+            g_list[t] = HTrinv @ Y_t
+        else:
+            # Here Y_t holds Y - H z_reference (see amxkf_inputs), so
+            #     g = H' R^-1 Y = H' R^-1 (Y - H z_reference) + G z_reference.
+            # Only the small departure from the reference state goes through
+            # the float32 product; the G z_reference part is added in float64.
+            g_from_departure = (HTrinv @ Y_t.astype(H_t.dtype)).astype(np.float64)
+            g_list[t] = g_from_departure + G_list[t] @ config.z_reference
 
     za_mu_current = zf_mu.copy() if config.za_mu_warmstart is None else config.za_mu_warmstart.copy()
 
@@ -865,7 +891,35 @@ def iterative_augmented_mxkf(config: amxkf_inputs) -> abs_inputs:
                          mean_correction=config.mean_correction,
                          G_list=G_list,
                          g_list=g_list,
+                         z_reference=config.z_reference,
                          )
+
+
+def observation_residuals(Y, H, z, z_reference=None):
+    """
+    Model-data residuals Y - H z for one period.
+
+    With z_reference None (h_precision = "float64", the default) this is
+    exactly Y - H @ z.
+
+    With a z_reference (h_precision = "float32", see precision.py), Y holds
+    Y - H z_reference rather than Y, and the residual is formed as
+
+        Y - H z = (Y - H z_reference) - H (z - z_reference).
+
+    The large background part, H z_reference, never passes through float32
+    arithmetic: the float32 product H (z - z_reference) only has to resolve
+    the much smaller departure from the reference state. Converting
+    z - z_reference to H's dtype keeps the product in float32 (multiplying a
+    float32 H by a float64 vector would make numpy build a float64 copy of
+    H). The result is float64.
+    """
+    if z_reference is None:
+        return Y - H @ z
+
+    departure = (z - z_reference).astype(H.dtype)
+
+    return Y - H @ departure
 
 
 def augmented_backward_sampler(
@@ -1092,7 +1146,7 @@ def augmented_backward_sampler(
 
     z[-1] = state_vector_mu_transform(z_mu[-1], config.xprior, config.bcprior, config.rprior, config.nbasis, config.nbc, config.nr)
 
-    residuals[-1] = (Y_dic[nperiod - 1] - Hz_dic[nperiod - 1] @ z[-1])
+    residuals[-1] = observation_residuals(Y_dic[nperiod - 1], Hz_dic[nperiod - 1], z[-1], config.z_reference)
 
     # -------------------------------------------------------------
     # Post-hoc mean correction set-up (see "Post-hoc mean correction"
@@ -1206,7 +1260,7 @@ def augmented_backward_sampler(
 
         z[t] = state_vector_mu_transform(z_mu[t], config.xprior, config.bcprior, config.rprior, config.nbasis, config.nbc, config.nr)
 
-        residuals[t] = Y_dic[t] - Hz_dic[t] @ z[t]
+        residuals[t] = observation_residuals(Y_dic[t], Hz_dic[t], z[t], config.z_reference)
 
     # Preserve chronological ordering.
     state_residuals = np.concatenate(residuals)
