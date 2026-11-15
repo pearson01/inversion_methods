@@ -58,7 +58,17 @@ from inversion_methods.bristau.inversion_bristau import augmented_ffbs_mxkf_gibb
 # inversion_bristau.py for the full description of every element.
 
 
-def _summarise_chain_output(gibbs_output):
+# Key under which a chain's full emissions trace travels when keep_chain_x is
+# on. It is popped off before the convergence check (an R-hat per basis
+# function and period would swamp the report) and returned stacked over
+# chains in convergence_report[CHAIN_XTRACE_KEY].
+CHAIN_XTRACE_KEY = "chain_xtrace"
+# With keep_chain_x, the per-chain hyperparameter/mean_x traces used for the
+# R-hat check are also handed back, stacked over chains, under this key.
+CHAIN_SUMMARIES_KEY = "chain_summaries"
+
+
+def _summarise_chain_output(gibbs_output, keep_x=False):
     """
     Pull out just the small pieces of a finished Gibbs sampler run that are
     needed to check whether chains agree with each other, and throw away
@@ -82,22 +92,29 @@ def _summarise_chain_output(gibbs_output):
         bristau_postprocessouts for that calculation), but it is a useful,
         free-to-compute check that the emissions state itself is mixing
         well, not just the hyperparameters.
+
+    With keep_x=True the full emissions trace (retained_iterations, nperiod,
+    nbasis) is also kept, as float32, under CHAIN_XTRACE_KEY, so that
+    per-chain country totals (and their R-hat/ESS) can be computed later.
     """
     (xtrace, _bctrace, _rtrace, var_exc_trace, sigma2_qx_trace,
      kappa_x_trace, _sigma2_qx_labels, _kappa_x_labels, tau_trace,
      _tau_labels, _gn_steps_trace, _gn_decrease_trace,
      _xtrace_uncorrected, _bctrace_uncorrected, _rtrace_uncorrected) = gibbs_output
 
-    return {
+    summary = {
         "sigma2_exc": var_exc_trace,
         "sigma2_qx": sigma2_qx_trace,
         "kappa_x": kappa_x_trace,
         "tau_resid": tau_trace,
         "mean_x": xtrace.mean(axis=-1),  # shape (retained_iterations, nperiod)
     }
+    if keep_x:
+        summary[CHAIN_XTRACE_KEY] = xtrace.astype(np.float32)
+    return summary
 
 
-def _run_one_chain(inversion_input, seed_sequence, keep_full_output, chain_index=0, nchain=1):
+def _run_one_chain(inversion_input, seed_sequence, keep_full_output, chain_index=0, nchain=1, keep_chain_x=False):
     """
     Run a single, independent chain. This function is what actually
     executes inside each separate worker process spawned by run_chains().
@@ -157,7 +174,7 @@ def _run_one_chain(inversion_input, seed_sequence, keep_full_output, chain_index
     if keep_full_output:
         return gibbs_output
 
-    return _summarise_chain_output(gibbs_output)
+    return _summarise_chain_output(gibbs_output, keep_x=keep_chain_x)
 
 
 def _stack_summaries(summaries):
@@ -210,6 +227,7 @@ def _check_convergence(stacked_summaries, rhat_threshold):
     idata = az.from_dict(posterior=stacked_summaries)
     rhat = az.rhat(idata)
     ess = az.ess(idata)
+    ess_tail = az.ess(idata, method="tail")
 
     report = {"rhat_threshold": rhat_threshold, "parameters": {}}
     finite_rhat_values = []
@@ -221,6 +239,7 @@ def _check_convergence(stacked_summaries, rhat_threshold):
         report["parameters"][name] = {
             "rhat": rhat_values.tolist(),
             "ess": ess_values.tolist(),
+            "ess_tail": np.atleast_1d(ess_tail[name].values).astype(float).tolist(),
         }
         finite_rhat_values.extend(rhat_values[np.isfinite(rhat_values)].tolist())
 
@@ -284,6 +303,7 @@ def run_chains(
     rhat_threshold=1.01,
     require_convergence=False,
     keep_chain_index=0,
+    keep_chain_x=False,
 ):
     """
     Run the Gibbs sampler once (nchain=1, the default) or as several fully
@@ -328,6 +348,17 @@ def run_chains(
         picked *before* looking at any results, since if the chains agree,
         any one of them is an equally valid choice -- picking a chain
         based on how it looks after the fact would bias the result.
+    keep_chain_x : bool, default False
+        If True (and nchain > 1), every chain also sends back its full
+        emissions trace as float32, and the stack of them, shaped
+        (nchain, retained_iterations, nperiod, nbasis), is returned in
+        convergence_report["chain_xtrace"]. Needed for per-chain country
+        totals (e.g. R-hat/ESS of the UK total). It is not part of the
+        R-hat check itself. Costs about 4 bytes x iterations x nperiod x
+        nbasis of memory per chain. The small per-chain traces used for the
+        R-hat check (sigma2_exc, sigma2_qx, kappa_x, tau_resid, mean_x),
+        each shaped (nchain, retained_iterations, ...), are also returned,
+        in convergence_report["chain_summaries"].
 
     Returns
     -------
@@ -377,7 +408,7 @@ def run_chains(
 
     with ProcessPoolExecutor(max_workers=nchain, mp_context=spawn_context) as pool:
         futures = [
-            pool.submit(_run_one_chain, inversion_input, seed, chain_index == keep_chain_index, chain_index, nchain)
+            pool.submit(_run_one_chain, inversion_input, seed, chain_index == keep_chain_index, chain_index, nchain, keep_chain_x)
             for chain_index, seed in enumerate(per_chain_seeds)
         ]
         # .result() blocks until that particular chain is done; since all
@@ -393,12 +424,20 @@ def run_chains(
     # still holding its full output at this point, so it gets summarised
     # here, in the main process, right before checking.
     summaries = [
-        _summarise_chain_output(result) if chain_index == keep_chain_index else result
+        _summarise_chain_output(result, keep_x=keep_chain_x) if chain_index == keep_chain_index else result
         for chain_index, result in enumerate(chain_results)
     ]
 
-    convergence_report = _check_convergence(_stack_summaries(summaries), rhat_threshold)
+    # The full emissions traces (keep_chain_x only) are not R-hat checked
+    # here; take them out before the check and hand them back stacked.
+    chain_xtraces = [summary.pop(CHAIN_XTRACE_KEY, None) for summary in summaries]
+
+    stacked_summaries = _stack_summaries(summaries)
+    convergence_report = _check_convergence(stacked_summaries, rhat_threshold)
     convergence_report["nchain"] = nchain
+    if keep_chain_x:
+        convergence_report[CHAIN_XTRACE_KEY] = np.stack(chain_xtraces)
+        convergence_report[CHAIN_SUMMARIES_KEY] = stacked_summaries
 
     _report_convergence(convergence_report, require_convergence)
 

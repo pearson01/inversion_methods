@@ -6,7 +6,13 @@ import pytest
 import xarray as xr
 import arviz as az
 
-from inversion_methods.bristau.inversion_bristau import build_group_id_coordinate, select_period_flux, country_totals
+from inversion_methods.bristau.inversion_bristau import (
+    build_group_id_coordinate,
+    select_period_flux,
+    country_totals,
+    country_weights,
+    country_total_traces,
+)
 
 
 def test_build_group_id_coordinate_all_zeros_when_no_country_grouping():
@@ -124,3 +130,26 @@ def test_country_totals_matches_per_cell_loop():
 
     for got, want in zip(result, (expected_median, expected_68, expected_95, expected_prior)):
         np.testing.assert_allclose(got, want, rtol=1e-10)
+
+
+def test_country_total_traces_reproduce_country_totals_exactly():
+    """Per-chain country traces (save_chain_traces) use the same weights and
+    arithmetic as country_totals, so the kept chain's medians must match the
+    saved countrymedian bit for bit."""
+    rng = np.random.default_rng(1)
+    nlat, nlon, nperiod, nbasis, ncountry, steps = 6, 7, 3, 5, 4, 101
+    xtrace = rng.lognormal(size=(steps, nperiod, nbasis))
+    apriori_flux = rng.random((nlat, nlon, nperiod))
+    bfarray = rng.integers(0, nbasis, (nlat, nlon))
+    cntrygrid = rng.integers(-1, ncountry, (nlat, nlon))
+    area = rng.random((nlat, nlon)) * 1e8
+    args = (apriori_flux, bfarray, cntrygrid, ncountry, area, 16.04, 1e12)
+
+    median, _, _, prior = country_totals(xtrace, *args)
+    weights = country_weights(*args)
+    traces = country_total_traces(xtrace, weights)
+
+    assert weights.shape == (nperiod, ncountry, nbasis)
+    assert traces.shape == (steps, nperiod, ncountry)
+    np.testing.assert_array_equal(np.median(traces, axis=0).T, median)
+    np.testing.assert_array_equal(weights.sum(axis=2).T, prior)

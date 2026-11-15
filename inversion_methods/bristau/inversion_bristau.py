@@ -18,6 +18,10 @@ from inversion_methods.bristau.tau_resid import tau_scheme_select, tau_trace_par
 from openghg_inversions import utils, convert
 from openghg_inversions.hbmcmc.hbmcmc_output import define_output_filename
 
+# How often (in completed Gibbs iterations) each chain prints its cumulative
+# CPU time; see log_chain_timing in augmented_ffbs_mxkf_gibbs_multi_slice.
+TIMING_EVERY = 50
+
 
 @dataclass
 class MessyInput:
@@ -347,6 +351,25 @@ def augmented_ffbs_mxkf_gibbs_multi_slice(config: InversionInput, rng=None, prin
         is 0).
     """
 
+    # CPU-time bookkeeping for the BRISTAU/RHIME cost comparison. Every chain
+    # (not only the one printing progress) writes grep-friendly lines:
+    #   TIMING bristau.chain chain=<k> nchain=<n> iter=<completed> cpu_s=<..> wall_s=<..>
+    # cpu_s is time.process_time(): cumulative CPU of this whole process, all
+    # threads (numba, BLAS) included. With nchain > 1 each chain is its own
+    # spawned process, so this counts only that chain. iter=start is logged on
+    # entry, iter=0 after setup, then every TIMING_EVERY completed iterations
+    # and at the end, so the CPU cost of any burn-in length can be read off.
+    chain_wall_start = time.perf_counter()
+
+    def log_chain_timing(completed):
+        print(
+            f"TIMING bristau.chain chain={chain_index} nchain={nchain} iter={completed} "
+            f"cpu_s={time.process_time():.3f} wall_s={time.perf_counter() - chain_wall_start:.3f}",
+            flush=True,
+        )
+
+    log_chain_timing("start")
+
     # ------------------------------------------------------------------
     # Configuration and validation
     # ------------------------------------------------------------------
@@ -570,6 +593,8 @@ def augmented_ffbs_mxkf_gibbs_multi_slice(config: InversionInput, rng=None, prin
     # ------------------------------------------------------------------
     # Gibbs iterations
     # ------------------------------------------------------------------
+
+    log_chain_timing(0)
 
     for i in range(config.iterations):
         iteration_start = time.perf_counter()
@@ -804,6 +829,9 @@ def augmented_ffbs_mxkf_gibbs_multi_slice(config: InversionInput, rng=None, prin
         if print_chain_progress and i % 50 == 0:
             print(gn_progress_message(sampler_inputs, period_labels, time.perf_counter() - iteration_start), flush=True,)
 
+        if (i + 1) % TIMING_EVERY == 0 or i + 1 == config.iterations:
+            log_chain_timing(i + 1)
+
     if print_chain_progress:
         sampling_seconds = time.perf_counter() - sampling_start
         print(f"Gauss-Newton analysis took {gn_seconds_total:.1f} s of {sampling_seconds:.1f} s sampling ({100 * gn_seconds_total / sampling_seconds:.1f}%).", flush=True,)
@@ -892,6 +920,18 @@ class PostProcessInput:
     # output file's attributes below so the convergence evidence travels
     # with the result rather than only appearing in a log.
     convergence_report: dict | None = None
+    # Every chain's emissions trace, (nchain, steps, nperiod, nbasis), set
+    # only when save_chain_traces is on (see multichain.run_chains,
+    # keep_chain_x). When set, per-chain country-total traces are written to
+    # the output as "countrytrace_chains" so R-hat/ESS of country totals can
+    # be computed across chains.
+    chain_xtrace: np.ndarray | None = None
+    # Every chain's hyperparameter and mean_x traces (save_chain_traces
+    # only), a dict of (nchain, steps, ...) arrays as returned in
+    # multichain.run_chains' convergence_report["chain_summaries"]. Written
+    # as chain_* variables, for choosing burn-in and computing R-hat/ESS
+    # after the run.
+    chain_summaries: dict | None = None
     # kappa_x setting and its kappa_x_minfold, recorded in the output
     # attributes with the kappa_x upper bound they give.
     kappa_x: str | float | None = None
@@ -938,13 +978,12 @@ def select_period_flux(flux_da: xr.DataArray, period_starts) -> np.ndarray:
     )
 
 
-def country_totals(xtrace, apriori_flux, bfarray, cntrygrid, ncountry, area, molarmass, unit_factor):
+def country_weights(apriori_flux, bfarray, cntrygrid, ncountry, area, molarmass, unit_factor):
     """
-    Posterior median, 68% and 95% HDI, and prior (x = 1) emission totals for each
-    country and period.
+    Prior emissions of each (country, basis function) pair per period, in
+    country units per year, so that a country total is weights @ x.
 
     Args:
-      xtrace: (steps, nperiod, nbasis) scaling factor trace.
       apriori_flux: (lat, lon, nperiod) prior flux in mol/m2/s.
       bfarray: (lat, lon) zero-based basis function index of each grid cell.
       cntrygrid: (lat, lon) country index of each grid cell.
@@ -954,16 +993,10 @@ def country_totals(xtrace, apriori_flux, bfarray, cntrygrid, ncountry, area, mol
       unit_factor: divisor converting g/yr to the output country units.
 
     Returns:
-      cntrymedian (ncountry, nperiod), cntry68 (ncountry, 2, nperiod),
-      cntry95 (ncountry, 2, nperiod), cntryprior (ncountry, nperiod).
+      weights (nperiod, ncountry, nbf), with nbf = max(bfarray) + 1.
     """
-    steps, nperiod, _ = xtrace.shape
+    nperiod = apriori_flux.shape[2]
     nbf = int(np.max(bfarray)) + 1
-
-    cntrymedian = np.zeros((ncountry, nperiod))
-    cntry68 = np.zeros((ncountry, 2, nperiod))
-    cntry95 = np.zeros((ncountry, 2, nperiod))
-    cntryprior = np.zeros((ncountry, nperiod))
 
     # Each grid cell contributes to one (country, basis function) pair, so the
     # weights for all pairs can be summed in a single bincount per period
@@ -971,16 +1004,61 @@ def country_totals(xtrace, apriori_flux, bfarray, cntrygrid, ncountry, area, mol
     pair_index = (cntrygrid[valid].astype(int) * nbf + bfarray[valid].astype(int))
     to_country_units = area[valid] * 3600 * 24 * 365 * molarmass / unit_factor
 
+    weights = np.zeros((nperiod, ncountry, nbf))
     for period in np.arange(nperiod):
-        weights = np.bincount(
+        weights[period] = np.bincount(
             pair_index,
             weights=apriori_flux[:, :, period][valid] * to_country_units,
             minlength=ncountry * nbf,
         ).reshape(ncountry, nbf)
+    return weights
 
-        cntrytottraces = xtrace[:, period, :nbf] @ weights.T
-        cntryprior[:, period] = weights.sum(axis=1)
 
+def country_total_traces(xtrace, weights):
+    """
+    Country-total trace for every sample, period and country.
+
+    Args:
+      xtrace: (steps, nperiod, nbasis) scaling factor trace.
+      weights: (nperiod, ncountry, nbf) from country_weights.
+
+    Returns:
+      (steps, nperiod, ncountry) array, in the units of weights.
+    """
+    steps, nperiod, _ = xtrace.shape
+    nbf = weights.shape[2]
+    totals = np.zeros((steps, nperiod, weights.shape[1]))
+    for period in np.arange(nperiod):
+        totals[:, period, :] = xtrace[:, period, :nbf] @ weights[period].T
+    return totals
+
+
+def country_totals(xtrace, apriori_flux, bfarray, cntrygrid, ncountry, area, molarmass, unit_factor):
+    """
+    Posterior median, 68% and 95% HDI, and prior (x = 1) emission totals for each
+    country and period.
+
+    Args:
+      xtrace: (steps, nperiod, nbasis) scaling factor trace.
+      apriori_flux, bfarray, cntrygrid, ncountry, area, molarmass, unit_factor:
+        see country_weights.
+
+    Returns:
+      cntrymedian (ncountry, nperiod), cntry68 (ncountry, 2, nperiod),
+      cntry95 (ncountry, 2, nperiod), cntryprior (ncountry, nperiod).
+    """
+    nperiod = xtrace.shape[1]
+
+    cntrymedian = np.zeros((ncountry, nperiod))
+    cntry68 = np.zeros((ncountry, 2, nperiod))
+    cntry95 = np.zeros((ncountry, 2, nperiod))
+
+    weights = country_weights(apriori_flux, bfarray, cntrygrid, ncountry, area, molarmass, unit_factor)
+    cntryprior = weights.sum(axis=2).T
+    cntrytottraces_all = country_total_traces(xtrace, weights)
+
+    for period in np.arange(nperiod):
+        cntrytottraces = cntrytottraces_all[:, period, :]
         for ci in range(ncountry):
             cntrytottrace = cntrytottraces[:, ci]
             cntrymedian[ci, period] = np.median(cntrytottrace, axis=0)
@@ -1189,6 +1267,15 @@ def bristau_postprocessouts(config: PostProcessInput) -> xr.Dataset:
             config.xtrace_uncorrected, apriori_flux, bfarray, cntrygrid, len(cntrynames), area, molarmass, unit_factor
         )
 
+    # Per-chain country-total traces (save_chain_traces only), from the same
+    # weights as the totals above. These follow config.xtrace, i.e. they are
+    # the mean-corrected samples when the correction is on.
+    if config.chain_xtrace is not None:
+        weights = country_weights(apriori_flux, bfarray, cntrygrid, len(cntrynames), area, molarmass, unit_factor)
+        countrytrace_chains = np.stack(
+            [country_total_traces(chain_x, weights) for chain_x in config.chain_xtrace]
+        ).astype(np.float32)  # (chain, stepnum, period, countrynames)
+
     Ymod = np.concatenate(list(Ymod_dic.values()))
 
     all_group_id = build_group_id_coordinate(config.nxout, config.nbasis, config.inner_group_id)
@@ -1264,6 +1351,18 @@ def bristau_postprocessouts(config: PostProcessInput) -> xr.Dataset:
         if config.nbc:
             data_vars["bctrace_uncorrected"] = (["stepnum", "period", "bc"], config.bctrace_uncorrected)
 
+    if config.chain_xtrace is not None:
+        data_vars["countrytrace_chains"] = (["chain", "stepnum", "period", "countrynames"], countrytrace_chains)
+
+    if config.chain_summaries is not None:
+        chain_summaries = config.chain_summaries
+        data_vars["chain_var_exc_trace"] = (["chain", "stepnum"], chain_summaries["sigma2_exc"])
+        data_vars["chain_sigma2_qx_trace"] = (["chain", "stepnum", "gqx"], chain_summaries["sigma2_qx"])
+        data_vars["chain_kappa_x_trace"] = (["chain", "stepnum", "gk"], chain_summaries["kappa_x"])
+        data_vars["chain_mean_x"] = (["chain", "stepnum", "period"], chain_summaries["mean_x"])
+        if config.tau_trace is not None:
+            data_vars["chain_tau_trace"] = (["chain", "stepnum", "gtau"], chain_summaries["tau_resid"])
+
     if config.nbc:
 
         Ymodbc = np.concatenate(list(Ymodbc_dic.values()))
@@ -1321,6 +1420,13 @@ def bristau_postprocessouts(config: PostProcessInput) -> xr.Dataset:
         outds.gn_steps_trace.attrs["longname"] = "Gauss-Newton iterations used in each period's analysis update"
         outds.gn_decrease_trace.attrs["longname"] = "predicted decrease in the analysis cost J (-2 log posterior) from one more Gauss-Newton step at each period's analysis mean"
 
+    if config.chain_xtrace is not None:
+        outds.countrytrace_chains.attrs["units"] = country_units
+        outds.countrytrace_chains.attrs["longname"] = (
+            "country total emissions trace for every chain (chain 0..nchain-1; the kept chain "
+            "is the one whose xtrace is saved), for cross-chain R-hat/ESS of country totals"
+        )
+
     if config.xtrace_uncorrected is not None:
         outds.countrymedian_uncorrected.attrs["units"] = country_units
         outds.country68_uncorrected.attrs["units"] = country_units
@@ -1373,6 +1479,8 @@ def bristau_postprocessouts(config: PostProcessInput) -> xr.Dataset:
         for parameter_name, values in report["parameters"].items():
             outds.attrs[f"nchain_rhat_{parameter_name}"] = values["rhat"]
             outds.attrs[f"nchain_ess_{parameter_name}"] = values["ess"]
+            if "ess_tail" in values:
+                outds.attrs[f"nchain_ess_tail_{parameter_name}"] = values["ess_tail"]
 
     # variables with variable length data types shouldn't be compressed
     # e.g. object ("O") or unicode ("U") type

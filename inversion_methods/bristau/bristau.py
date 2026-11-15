@@ -1,3 +1,4 @@
+import resource
 import time
 from dataclasses import dataclass, replace
 
@@ -139,18 +140,50 @@ class InversionParameters:
     #               are still finding out how often/how badly this happens.
     #               True instead stops the run with an error and produces no
     #               output at all if the chains disagree.
+    # save_chain_traces (bool): False (default) keeps only one chain's output,
+    #               as above. True (needs nchain > 1) also writes every
+    #               chain's country-total trace ("countrytrace_chains",
+    #               dims chain/stepnum/period/countrynames) so R-hat and ESS
+    #               of country totals can be computed across chains, e.g.
+    #               for the BRISTAU/RHIME CPU-time comparison. Each chain
+    #               then also ships its emissions trace back as float32
+    #               (about 4 x iterations x nperiod x nbasis bytes per chain).
     nchain: int = 1
     chain_seed: int | None = None
     rhat_threshold: float = 1.01
     require_convergence: bool = False
+    save_chain_traces: bool = False
+
+
+def _cpu_seconds():
+    """Cumulative user + system CPU seconds of this process (all threads)
+    plus its finished, waited-for child processes (e.g. the chain workers
+    once run_chains' process pool has shut down)."""
+    total = 0.0
+    for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN):
+        usage = resource.getrusage(who)
+        total += usage.ru_utime + usage.ru_stime
+    return total
+
+
+def _log_phase_timing(label, wall_seconds, cpu_start):
+    """Grep-friendly TIMING line for a whole phase of bristau_function."""
+    print(
+        f"TIMING bristau.{label} wall_s={wall_seconds:.3f} cpu_s={_cpu_seconds() - cpu_start:.3f} "
+        f"cpu_cumulative_s={_cpu_seconds():.3f}",
+        flush=True,
+    )
 
 
 def bristau_function(config: InversionParameters):
 
     # Fail on a bad kappa_x_minfold before the (slow) data loading.
     validate_kappa_x_minfold(config.kappa_x_minfold)
+    if config.save_chain_traces and config.nchain < 2:
+        raise ValueError("save_chain_traces = True needs nchain > 1 (per-chain traces only exist for multi-chain runs).")
 
     start_data = time.time()
+    cpu_start_data = _cpu_seconds()
 
     data_config = DataConfig(species=config.species, 
                              sites=config.sites,
@@ -265,6 +298,7 @@ def bristau_function(config: InversionParameters):
         )
 
     end_data = time.time()
+    _log_phase_timing("data", end_data - start_data, cpu_start_data)
 
     if ningroup is not None:
         print(f"Data extraction and preparation complete. {ningroup} inner groups. Time taken = {end_data-start_data:.4f} seconds", flush=True)
@@ -272,6 +306,7 @@ def bristau_function(config: InversionParameters):
         print(f"Data extraction and preparation complete. No country groups. Time taken = {end_data-start_data:.4f} seconds", flush=True)
 
     start_haffbs = time.time()
+    cpu_start_haffbs = _cpu_seconds()
 
 
     # run_chains() runs the Gibbs sampler once (config.nchain=1, the
@@ -287,7 +322,16 @@ def bristau_function(config: InversionParameters):
         chain_seed=config.chain_seed,
         rhat_threshold=config.rhat_threshold,
         require_convergence=config.require_convergence,
+        keep_chain_x=config.save_chain_traces,
     )
+
+    # Every chain's emissions trace and hyperparameter traces
+    # (save_chain_traces only); kept out of the report so the report stays
+    # small attributes only.
+    chain_xtrace = chain_summaries = None
+    if convergence_report is not None:
+        chain_xtrace = convergence_report.pop("chain_xtrace", None)
+        chain_summaries = convergence_report.pop("chain_summaries", None)
 
     (xtrace,
     bctrace,
@@ -308,10 +352,12 @@ def bristau_function(config: InversionParameters):
 
 
     end_haffbs = time.time()
+    _log_phase_timing("sampling", end_haffbs - start_haffbs, cpu_start_haffbs)
 
     print(f"Sampling Complete. Time taken = {end_haffbs-start_haffbs:.4f} seconds.")
 
     start_post = time.time()
+    cpu_start_post = _cpu_seconds()
 
     post_process_input = PostProcessInput(xtrace=xtrace,
                                           bctrace=bctrace,
@@ -357,6 +403,8 @@ def bristau_function(config: InversionParameters):
                                           bctrace_uncorrected=bctrace_uncorrected,
                                           rtrace_uncorrected=rtrace_uncorrected,
                                           convergence_report=convergence_report,
+                                          chain_xtrace=chain_xtrace,
+                                          chain_summaries=chain_summaries,
                                           kappa_x=config.kappa_x,
                                           kappa_x_minfold=config.kappa_x_minfold,
                                           )
@@ -365,6 +413,7 @@ def bristau_function(config: InversionParameters):
     outsds = bristau_postprocessouts(post_process_input)
 
     end_post = time.time()
+    _log_phase_timing("postprocess", end_post - start_post, cpu_start_post)
 
     print(f"Post processing Complete. Time taken = {end_post-start_post:.4f} seconds")
 

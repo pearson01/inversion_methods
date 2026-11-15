@@ -302,3 +302,53 @@ def test_run_chains_default_does_not_raise_on_failure(capsys):
 
     n_retained = config.iterations - int(0.2 * config.iterations)
     assert result[0].shape[0] == n_retained
+
+
+# ---------------------------------------------------------------------
+# save_chain_traces / keep_chain_x and the CPU-time TIMING lines
+# ---------------------------------------------------------------------
+
+def test_run_chains_keep_chain_x_returns_every_chains_xtrace():
+    config = _make_small_inversion_input(iterations=40)
+
+    result, report = run_chains(config, nchain=2, chain_seed=3, keep_chain_x=True)
+
+    chain_xtrace = report["chain_xtrace"]
+    assert chain_xtrace.dtype == np.float32
+    assert chain_xtrace.shape == (2,) + result[0].shape
+    # chain 0 is the kept chain, so its slice is the returned xtrace
+    np.testing.assert_array_equal(chain_xtrace[0], result[0].astype(np.float32))
+    assert not np.array_equal(chain_xtrace[0], chain_xtrace[1])
+    # the full traces are not R-hat checked, so the report's parameters are unchanged
+    assert set(report["parameters"].keys()) == {"sigma2_exc", "sigma2_qx", "kappa_x", "tau_resid", "mean_x"}
+    for values in report["parameters"].values():
+        assert len(values["ess_tail"]) == len(values["ess"])
+    summaries = report["chain_summaries"]
+    assert set(summaries) == {"sigma2_exc", "sigma2_qx", "kappa_x", "tau_resid", "mean_x"}
+    np.testing.assert_array_equal(summaries["sigma2_exc"][0], result[3])
+    assert summaries["mean_x"].shape == (2,) + result[0].shape[:2]
+
+
+def test_run_chains_without_keep_chain_x_has_no_chain_xtrace():
+    config = _make_small_inversion_input(iterations=20)
+    _, report = run_chains(config, nchain=2, chain_seed=3)
+    assert "chain_xtrace" not in report
+    assert "chain_summaries" not in report
+
+
+def test_every_chain_prints_cpu_timing_lines(capsys):
+    """Each chain (keeper or not) logs cumulative CPU at start, after setup,
+    every TIMING_EVERY iterations and at the end."""
+    from inversion_methods.bristau.inversion_bristau import TIMING_EVERY
+
+    iterations = TIMING_EVERY + 7
+    config = _make_small_inversion_input(iterations=iterations)
+    seed = np.random.SeedSequence(2).spawn(1)[0]
+    _run_one_chain(config, seed, keep_full_output=False, chain_index=1, nchain=4)
+
+    lines = [line for line in capsys.readouterr().out.splitlines() if line.startswith("TIMING bristau.chain ")]
+    fields = [dict(item.split("=") for item in line.split()[2:]) for line in lines]
+    assert [f["iter"] for f in fields] == ["start", "0", str(TIMING_EVERY), str(iterations)]
+    assert all(f["chain"] == "1" and f["nchain"] == "4" for f in fields)
+    cpu = [float(f["cpu_s"]) for f in fields]
+    assert cpu == sorted(cpu)
